@@ -1,32 +1,214 @@
+"""Classical DIP project: automatically locate and crop a vehicle license plate.
+
+Usage:
+    python main.py path/to/car.jpg
+    python main.py path/to/vehicle.jpg --output-dir results
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
 import cv2
+import matplotlib.pyplot as plt
 import numpy as np
-from show import showImg
 
-img=cv2.imread("images/cat.jpg")
-if img is None:
-    raise FileNotFoundError("file not found")
-flt=img.astype(np.float32)
-brightness=[-100,0,50,100]
-contrast=[0.5,0,2.5,5]
-# mid_gray=[]
-images=[]
-titles=[]
-for i in brightness:
-    bright=np.clip(flt+i,0,255).astype(np.uint8)
-    images.append(bright)
-    titles.append(f"Brightness :{i}")
 
-for i in contrast:
-    cn=np.clip(i*flt,0,255).astype(np.uint8)
-    images.append(cn)
-    titles.append(f"Contrast : {i}")
+def resize_for_detection(image: np.ndarray, max_width: int = 1200) -> tuple[np.ndarray, float]:
+    """Resize large images for faster processing; return image and scale factor."""
+    height, width = image.shape[:2]
+    if width <= max_width:
+        return image.copy(), 1.0
+    scale = max_width / width
+    resized = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return resized, scale
 
-# for i in brightness:
-#     alpha=259*(i+255)/(255*(259-i))
-#     mid_gray=np.clip((alpha*(flt-128))+128,0,255).astype(np.uint8)
-#     images.append(mid_gray)
-#     titles.append(f"Mid Gray : {i}")
-showImg(images,titles,)
 
-# as i already knew increasing/decreasing brightness will make it color close to black or white but i thought increasing contrast could make it like orange or like dark orange
-#  In brightness the increasing make the overall enviroment light and decreasing darken it and same with contrast but it multiples the effect 
+def enhance_image(image_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Apply CLAHE to luminance, then denoise while preserving plate edges."""
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced_l = clahe.apply(l_channel)
+    enhanced_bgr = cv2.cvtColor(
+        cv2.merge((enhanced_l, a_channel, b_channel)), cv2.COLOR_LAB2BGR
+    )
+    gray = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2GRAY)
+    denoised = cv2.bilateralFilter(gray, d=9, sigmaColor=75, sigmaSpace=75)
+    return enhanced_bgr, denoised
+
+
+def make_detection_maps(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Highlight character edges and form connected candidate regions."""
+    height, width = gray.shape
+    kernel_w = max(13, width // 45)
+    kernel_h = max(5, height // 90)
+    blackhat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_w, kernel_h))
+    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, blackhat_kernel)
+
+    grad_x = cv2.Sobel(blackhat, cv2.CV_32F, 1, 0, ksize=3)
+    grad_x = np.absolute(grad_x)
+    if grad_x.max() > grad_x.min():
+        grad_x = (255 * (grad_x - grad_x.min()) / (grad_x.max() - grad_x.min())).astype(np.uint8)
+    else:
+        grad_x = np.zeros_like(gray)
+
+    _, binary = cv2.threshold(grad_x, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    close_w = max(17, width // 30)
+    close_h = max(3, height // 100)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, close_h))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, close_kernel, iterations=2)
+    binary = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+        iterations=1,
+    )
+    return blackhat, grad_x, binary
+
+
+def candidate_score(rect: tuple[int, int, int, int], image_shape: tuple[int, int]) -> float | None:
+    """Score plate-like rectangles using geometry and area constraints."""
+    x, y, w, h = rect
+    image_h, image_w = image_shape
+    if h <= 0 or w <= 0:
+        return None
+    ratio = w / float(h)
+    area_fraction = (w * h) / float(image_w * image_h)
+    if not (2.0 <= ratio <= 6.5 and 0.001 <= area_fraction <= 0.25):
+        return None
+
+    ratio_score = np.exp(-((ratio - 4.0) ** 2) / (2 * 1.5**2))
+    area_score = min(1.0, area_fraction / 0.025)
+    return float(0.75 * ratio_score + 0.25 * area_score)
+
+
+def find_plate(image_bgr: np.ndarray, binary: np.ndarray) -> tuple[tuple[int, int, int, int] | None, list[tuple[int, int, int, int]]]:
+    """Find and rank plate candidates from threshold and edge maps."""
+    image_h, image_w = binary.shape
+    all_rects: list[tuple[int, int, int, int]] = []
+
+    for source in (binary, cv2.Canny(binary, 60, 180)):
+        contours, _ = cv2.findContours(source.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            pad_x = max(2, int(w * 0.04))
+            pad_y = max(2, int(h * 0.12))
+            x0, y0 = max(0, x - pad_x), max(0, y - pad_y)
+            x1, y1 = min(image_w, x + w + pad_x), min(image_h, y + h + pad_y)
+            rect = (x0, y0, x1 - x0, y1 - y0)
+            if candidate_score(rect, (image_h, image_w)) is not None:
+                all_rects.append(rect)
+
+    # Remove near-duplicate rectangles generated by the two detection maps.
+    unique: list[tuple[int, int, int, int]] = []
+    for rect in sorted(all_rects, key=lambda r: candidate_score(r, (image_h, image_w)) or 0, reverse=True):
+        x, y, w, h = rect
+        center = (x + w / 2, y + h / 2)
+        duplicate = False
+        for ux, uy, uw, uh in unique:
+            other_center = (ux + uw / 2, uy + uh / 2)
+            if abs(center[0] - other_center[0]) < 0.08 * image_w and abs(center[1] - other_center[1]) < 0.08 * image_h:
+                duplicate = True
+                break
+        if not duplicate:
+            unique.append(rect)
+
+    if not unique:
+        return None, []
+
+    best = max(unique, key=lambda r: candidate_score(r, (image_h, image_w)) or 0)
+    return best, unique[:8]
+
+
+def save_visualization(
+    original_bgr: np.ndarray,
+    enhanced_bgr: np.ndarray,
+    gray: np.ndarray,
+    blackhat: np.ndarray,
+    gradient: np.ndarray,
+    binary: np.ndarray,
+    best_rect: tuple[int, int, int, int],
+    candidates: list[tuple[int, int, int, int]],
+    crop: np.ndarray,
+    destination: Path,
+) -> None:
+    """Save a visual report of the processing pipeline."""
+    original_rgb = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
+    enhanced_rgb = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2RGB)
+    candidate_view = original_rgb.copy()
+    for index, (x, y, w, h) in enumerate(candidates):
+        color = (255, 190, 0) if (x, y, w, h) == best_rect else (30, 170, 255)
+        cv2.rectangle(candidate_view, (x, y), (x + w, y + h), color, 2)
+        cv2.putText(candidate_view, str(index + 1), (x, max(20, y - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+
+    fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+    views = [
+        (original_rgb, "Original image", None),
+        (enhanced_rgb, "Contrast enhanced (CLAHE)", None),
+        (gray, "Enhanced grayscale", "gray"),
+        (blackhat, "Black-hat morphology", "gray"),
+        (gradient, "Horizontal Sobel edges", "gray"),
+        (binary, "Otsu threshold + morphology", "gray"),
+        (candidate_view, "Detected candidates (yellow = selected)", None),
+        (crop_rgb, "Automatically cropped plate", None),
+    ]
+    for ax, (image, title, cmap) in zip(axes.flat, views):
+        ax.imshow(image, cmap=cmap)
+        ax.set_title(title, fontsize=10)
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(destination, dpi=160, bbox_inches="tight")
+    plt.show()
+
+
+def run(image_path: Path, output_dir: Path) -> int:
+    image = cv2.imread(str(image_path))
+    if image is None:
+        print(f"Could not open image: {image_path}")
+        return 1
+
+    working, scale = resize_for_detection(image)
+    enhanced, gray = enhance_image(working)
+    blackhat, gradient, binary = make_detection_maps(gray)
+    best_rect, candidates = find_plate(working, binary)
+
+    if best_rect is None:
+        print("No plate candidate was found.")
+        print("Try a clearer, closer, front-facing vehicle image with the plate visible.")
+        return 2
+
+    x, y, w, h = best_rect
+    crop = working[y : y + h, x : x + w]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    crop_path = output_dir / "plate_crop.png"
+    report_path = output_dir / "processing_steps.png"
+    cv2.imwrite(str(crop_path), crop)
+
+    marked = working.copy()
+    cv2.rectangle(marked, (x, y), (x + w, y + h), (0, 220, 0), 3)
+    marked_path = output_dir / "detected_plate.png"
+    cv2.imwrite(str(marked_path), marked)
+
+    save_visualization(working, enhanced, gray, blackhat, gradient, binary, best_rect, candidates, crop, report_path)
+    print(f"Plate candidate detected at resized-image coordinates: x={x}, y={y}, width={w}, height={h}")
+    print(f"Original image scale factor: {scale:.3f}")
+    print(f"Cropped plate saved to: {crop_path}")
+    print(f"Marked image saved to: {marked_path}")
+    print(f"Processing visualization saved to: {report_path}")
+    print("This classical DIP method estimates the plate region; check the output because difficult images can produce false detections.")
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Automatically detect and crop a vehicle license plate using classical DIP.")
+    parser.add_argument("image", type=Path, help="Path to a vehicle image")
+    parser.add_argument("--output-dir", type=Path, default=Path("results"), help="Folder for saved outputs (default: results)")
+    args = parser.parse_args()
+    raise SystemExit(run(args.image, args.output_dir))
+
+
+if __name__ == "__main__":
+    main()
